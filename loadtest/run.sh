@@ -17,6 +17,7 @@ if [ "$("${PSQL[@]}" -c 'SELECT count(*) FROM endpoints')" = "0" ]; then
     -d '{"url":"http://receiver:9000/hook","max_concurrency":64}' >/dev/null
 fi
 
+mkdir -p loadtest/results
 START=$("${PSQL[@]}" -c "SELECT now()")
 k6 run --quiet -e RATE="$RATE" -e DURATION="$DURATION" -e BASE_URL="$BASE_URL" \
   --summary-export "loadtest/results/k6-${RATE}.json" loadtest/events.js
