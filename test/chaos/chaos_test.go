@@ -198,7 +198,7 @@ func TestChaosNoLossUnderCrashes(t *testing.T) {
 	var dead, inFlightSlots, attemptsSpent, attemptsLogged, reclaimed int
 	q := `SELECT
 		(SELECT count(*) FROM deliveries WHERE status = 'dead'),
-		(SELECT coalesce(sum(in_flight), 0) FROM endpoints),
+		(SELECT coalesce(sum(in_flight), 0) FROM endpoint_state),
 		(SELECT sum(attempts) FROM deliveries),
 		(SELECT count(*) FROM delivery_attempts),
 		(SELECT count(DISTINCT d.id) FROM deliveries d

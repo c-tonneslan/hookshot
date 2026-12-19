@@ -1,15 +1,25 @@
--- Endpoints are the webhook targets. in_flight, consecutive_failures and
--- circuit_open_until are delivery bookkeeping owned by the worker.
+-- Endpoints are the webhook targets. Rows are written once and not updated
+-- by the delivery path.
 CREATE TABLE endpoints (
-    id                   BIGSERIAL PRIMARY KEY,
-    url                  TEXT        NOT NULL,
-    secret               TEXT        NOT NULL,
-    event_types          TEXT[]      NOT NULL DEFAULT '{}', -- empty = all types
-    max_concurrency      INT         NOT NULL DEFAULT 4 CHECK (max_concurrency > 0),
-    in_flight            INT         NOT NULL DEFAULT 0 CHECK (in_flight >= 0),
-    consecutive_failures INT         NOT NULL DEFAULT 0,
-    circuit_open_until   TIMESTAMPTZ,
-    created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+    id              BIGSERIAL PRIMARY KEY,
+    url             TEXT        NOT NULL,
+    secret          TEXT        NOT NULL,
+    event_types     TEXT[]      NOT NULL DEFAULT '{}', -- empty = all types
+    max_concurrency INT         NOT NULL DEFAULT 4 CHECK (max_concurrency > 0),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Per-endpoint delivery bookkeeping, updated on every claim and completion.
+-- It lives in its own table on purpose: every INSERT into deliveries takes a
+-- foreign-key share lock on its endpoints row, and if that same row were also
+-- being updated hundreds of times a second, Postgres would have to track the
+-- overlapping lockers as MultiXacts. Under load that contention pinned
+-- Postgres at ~7 cores and capped intake at ~700 events/s.
+CREATE TABLE endpoint_state (
+    endpoint_id          BIGINT PRIMARY KEY REFERENCES endpoints (id),
+    in_flight            INT    NOT NULL DEFAULT 0 CHECK (in_flight >= 0),
+    consecutive_failures INT    NOT NULL DEFAULT 0,
+    circuit_open_until   TIMESTAMPTZ
 );
 
 CREATE TABLE events (

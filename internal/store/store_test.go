@@ -254,11 +254,11 @@ func TestPerEndpointConcurrencyLimitIsStrict(t *testing.T) {
 		t.Fatalf("claimed %d deliveries concurrently, want exactly 3", claimed)
 	}
 	var inFlight int
-	if err := pool.QueryRow(ctx, `SELECT in_flight FROM endpoints WHERE id = $1`, limited.ID).Scan(&inFlight); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT in_flight FROM endpoint_state WHERE endpoint_id = $1`, limited.ID).Scan(&inFlight); err != nil {
 		t.Fatal(err)
 	}
 	if inFlight != 3 {
-		t.Fatalf("endpoints.in_flight = %d, want 3", inFlight)
+		t.Fatalf("endpoint_state.in_flight = %d, want 3", inFlight)
 	}
 }
 
@@ -287,7 +287,7 @@ func TestCircuitBreakerOpensAndResets(t *testing.T) {
 	}
 
 	// Cooldown passes; the next attempt succeeds and closes the circuit.
-	if _, err := pool.Exec(ctx, `UPDATE endpoints SET circuit_open_until = now() - interval '1s' WHERE id = $1`, ep.ID); err != nil {
+	if _, err := pool.Exec(ctx, `UPDATE endpoint_state SET circuit_open_until = now() - interval '1s' WHERE endpoint_id = $1`, ep.ID); err != nil {
 		t.Fatal(err)
 	}
 	job := mustClaim(t, s)
@@ -296,7 +296,7 @@ func TestCircuitBreakerOpensAndResets(t *testing.T) {
 	}
 	var failures int
 	var openUntil *time.Time
-	if err := pool.QueryRow(ctx, `SELECT consecutive_failures, circuit_open_until FROM endpoints WHERE id = $1`, ep.ID).Scan(&failures, &openUntil); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT consecutive_failures, circuit_open_until FROM endpoint_state WHERE endpoint_id = $1`, ep.ID).Scan(&failures, &openUntil); err != nil {
 		t.Fatal(err)
 	}
 	if failures != 0 || openUntil != nil {
@@ -329,10 +329,10 @@ func forceDue(t *testing.T, pool *pgxpool.Pool, id int64) {
 func assertInFlight(t *testing.T, pool *pgxpool.Pool, want int) {
 	t.Helper()
 	var got int
-	if err := pool.QueryRow(context.Background(), `SELECT coalesce(sum(in_flight), 0) FROM endpoints`).Scan(&got); err != nil {
+	if err := pool.QueryRow(context.Background(), `SELECT coalesce(sum(in_flight), 0) FROM endpoint_state`).Scan(&got); err != nil {
 		t.Fatal(err)
 	}
 	if got != want {
-		t.Fatalf("total endpoints.in_flight = %d, want %d", got, want)
+		t.Fatalf("total endpoint_state.in_flight = %d, want %d", got, want)
 	}
 }

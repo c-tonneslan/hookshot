@@ -53,9 +53,14 @@ func (s *Store) CreateEndpoint(ctx context.Context, e Endpoint) (Endpoint, error
 		e.EventTypes = []string{}
 	}
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO endpoints (url, secret, event_types, max_concurrency)
-		VALUES ($1, $2, $3, $4)
-		RETURNING id, created_at`,
+		WITH ep AS (
+		    INSERT INTO endpoints (url, secret, event_types, max_concurrency)
+		    VALUES ($1, $2, $3, $4)
+		    RETURNING id, created_at
+		), state AS (
+		    INSERT INTO endpoint_state (endpoint_id) SELECT id FROM ep
+		)
+		SELECT id, created_at FROM ep`,
 		e.URL, e.Secret, e.EventTypes, e.MaxConcurrency,
 	).Scan(&e.ID, &e.CreatedAt)
 	return e, err
