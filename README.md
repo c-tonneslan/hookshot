@@ -91,6 +91,8 @@ Duplicates can come from:
 
 After failed attempt *n*, the delay is drawn uniformly from `[c/2, c]`, where `c = min(BACKOFF_MAX, BACKOFF_BASE × 2^(n-1))`. This is "equal jitter". The jitter keeps a burst of failures (an endpoint that was down for a minute) from coming back as a synchronized wave of retries. Keeping the lower half fixed means the delay still grows with each attempt, which "full jitter" doesn't guarantee. With the defaults (1s base, 1h cap, 12 attempts), the 11 waits add up to between 17 and 34 minutes before a delivery is dead-lettered. Raise `MAX_ATTEMPTS` to keep retrying for longer: each extra attempt adds up to an hour once the cap is reached. All non-2xx responses are retried, including redirects, which are deliberately not followed (following one would send the signed payload to a URL nobody registered).
 
+**`Retry-After`.** When a 429 or 503 response carries `Retry-After`, in either the delay-seconds (`120`) or HTTP-date (`Wed, 21 Oct 2026 07:28:00 GMT`) form, hookshot waits that long instead of using its own backoff. A date in the past means "retry now". The wait is clamped to `BACKOFF_MAX`, so one header can't park a delivery for a day. Each attempt in the log records the raw header (`retry_after`) and the delay actually honored after clamping (`retry_after_ms`). An unparseable header is recorded and ignored, and the normal backoff applies. On any other status the header is ignored. A server-supplied delay still spends an attempt, so a receiver that keeps answering 429 is dead-lettered after `MAX_ATTEMPTS` like any other failure.
+
 ### Leases instead of long transactions
 
 One option is to hold the row lock (an open transaction) for the whole HTTP call. That would make crash recovery automatic, but it ties up a database connection for up to `ATTEMPT_TIMEOUT` per in-flight delivery. hookshot commits the claim right away and protects the job with a lease (`LEASE`, which must be longer than `ATTEMPT_TIMEOUT`). The cost is that recovering from a crash takes up to one lease period rather than happening instantly.
@@ -113,6 +115,7 @@ The first version capped out far below what the hardware could do. Each fix is i
 | Failure | What happens | Proven by |
 |---|---|---|
 | Receiver returns 5xx, 4xx, or 3xx | Retried with jittered backoff; dead-lettered after `MAX_ATTEMPTS`; replayable | `TestRetriesUntilSuccess`, `TestDeadLettersAfterMaxAttempts`, `TestRedirectIsNotFollowed` |
+| Receiver returns 429 or 503 with `Retry-After` | Waits as asked (seconds or HTTP-date), clamped to `BACKOFF_MAX`; header and honored delay recorded in the attempt log | `TestRetryAfterSecondsIsHonoredAndLogged`, `TestRetryAfterDateIsClampedToMaxBackoff`, `TestParseRetryAfter` |
 | Receiver hangs | Per-attempt timeout; counted as a failure | `TestTimeoutIsAFailure`, chaos test stalls |
 | Receiver processed the request but the ack was lost | Redelivered with the same `Idempotency-Key`; receiver dedupes | chaos test (`duplicates_absorbed`) |
 | Worker process killed mid-delivery (`kill -9`) | Lease expires, reaper requeues, another worker delivers | chaos test (SIGKILL twice) |
@@ -222,7 +225,7 @@ curl -s -XPOST localhost:8080/v1/deliveries/1/replay
 |---|---|---|
 | `POST` | `/v1/endpoints` | `{url, secret?, event_types?, max_concurrency?}`. If `secret` is omitted, one is generated and returned once. Empty `event_types` means all types. |
 | `POST` | `/v1/events` | `Idempotency-Key` header required. `{type, payload}`. 202 when created, 200 for a duplicate key (original returned). |
-| `GET` | `/v1/deliveries/{id}` | Status, attempt count, next attempt time, last error, full attempt log. |
+| `GET` | `/v1/deliveries/{id}` | Status, attempt count, next attempt time, last error, full attempt log (including any `Retry-After` the receiver sent and the delay honored). |
 | `POST` | `/v1/deliveries/{id}/replay` | Only for `succeeded` or `dead`; 409 otherwise. Resets the attempt budget. |
 | `GET` | `/healthz`, `/readyz`, `/metrics` | Liveness; readiness (DB ping, fails while draining); Prometheus. |
 
@@ -288,5 +291,5 @@ deploy              Prometheus config, Grafana provisioning + dashboard
 - **Retention.** Succeeded deliveries and attempt logs are kept forever. A real deployment needs a cleanup job, or time-partitioned tables.
 - **Per-endpoint throughput ceiling.** Every claim and completion for an endpoint updates that endpoint's `endpoint_state` row, which caps a single endpoint at roughly 1.3k deliveries/s here. Sharding the slot counter (N rows per endpoint) or keeping slots in process memory with a looser cross-process limit would raise it.
 - **SSRF protection.** Endpoint URLs aren't checked against private address ranges. A multi-tenant deployment would need that.
-- **Smarter retry policy.** Honor `Retry-After`, and treat `410 Gone` as "disable this endpoint".
+- **Smarter retry policy.** Treat `410 Gone` as "disable this endpoint".
 - No UI, no multi-tenancy, no hosted deploy (out of scope by design).

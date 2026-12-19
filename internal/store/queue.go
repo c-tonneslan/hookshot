@@ -103,6 +103,12 @@ type Result struct {
 	// For failures: either Dead is set, or RetryAt says when to try again.
 	Dead    bool
 	RetryAt time.Time
+	// RetryAfterHeader is the raw Retry-After header of a 429 or 503
+	// response, if any. RetryAfter is the delay that was honored because of
+	// it (parsed, then clamped to the maximum backoff), or nil if the header
+	// was absent or unusable and the normal backoff applied.
+	RetryAfterHeader string
+	RetryAfter       *time.Duration
 }
 
 // BreakerPolicy controls the per-endpoint circuit breaker: after Threshold
@@ -138,9 +144,15 @@ func (s *Store) Complete(ctx context.Context, job *Job, r Result, bp BreakerPoli
 		status = StatusPending
 		nextAttempt = &r.RetryAt
 	}
-	var lastErr, statusCode any
+	var lastErr, statusCode, retryAfterHeader, retryAfterMS any
 	if r.Error != "" {
 		lastErr = r.Error
+	}
+	if r.RetryAfterHeader != "" {
+		retryAfterHeader = r.RetryAfterHeader
+	}
+	if r.RetryAfter != nil {
+		retryAfterMS = r.RetryAfter.Milliseconds()
 	}
 	if r.StatusCode != 0 {
 		statusCode = r.StatusCode
@@ -162,8 +174,9 @@ func (s *Store) Complete(ctx context.Context, job *Job, r Result, bp BreakerPoli
 		    WHERE id = $1 AND lease_token = $2::uuid AND status = 'in_flight'
 		    RETURNING id, endpoint_id
 		), logged AS (
-		    INSERT INTO delivery_attempts (delivery_id, attempt, status_code, error, duration_ms, started_at)
-		    SELECT id, $6, $7, $5, $8, $9 FROM done
+		    INSERT INTO delivery_attempts (delivery_id, attempt, status_code, error, duration_ms, started_at,
+		                                   retry_after, retry_after_ms)
+		    SELECT id, $6, $7, $5, $8, $9, $13, $14 FROM done
 		), breaker AS (
 		    UPDATE endpoint_state s
 		    SET in_flight = s.in_flight - 1,
@@ -180,7 +193,7 @@ func (s *Store) Complete(ctx context.Context, job *Job, r Result, bp BreakerPoli
 		       (SELECT circuit_open_until FROM breaker)`,
 		job.DeliveryID, job.LeaseToken, status, nextAttempt, lastErr,
 		job.Attempt, statusCode, r.Duration.Milliseconds(), r.StartedAt,
-		r.Success, bp.Threshold, bp.Cooldown.Milliseconds(),
+		r.Success, bp.Threshold, bp.Cooldown.Milliseconds(), retryAfterHeader, retryAfterMS,
 	).Scan(&matched, &c.CircuitOpened, &openUntil)
 	if err != nil {
 		return Completion{}, err

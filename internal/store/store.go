@@ -160,6 +160,11 @@ type Attempt struct {
 	Error      *string   `json:"error"`
 	DurationMS int       `json:"duration_ms"`
 	StartedAt  time.Time `json:"started_at"`
+	// Set when a 429 or 503 carried a Retry-After header: the raw value, and
+	// the delay honored (after clamping to the max backoff; null if the
+	// header couldn't be parsed).
+	RetryAfter   *string `json:"retry_after,omitempty"`
+	RetryAfterMS *int64  `json:"retry_after_ms,omitempty"`
 }
 
 func (s *Store) GetDelivery(ctx context.Context, id int64) (Delivery, error) {
@@ -178,7 +183,7 @@ func (s *Store) GetDelivery(ctx context.Context, id int64) (Delivery, error) {
 	}
 
 	rows, err := s.pool.Query(ctx, `
-		SELECT attempt, status_code, error, duration_ms, started_at
+		SELECT attempt, status_code, error, duration_ms, started_at, retry_after, retry_after_ms
 		FROM delivery_attempts WHERE delivery_id = $1 ORDER BY id`, id)
 	if err != nil {
 		return Delivery{}, err

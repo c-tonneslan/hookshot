@@ -140,9 +140,22 @@ func (p *Pool) process(ctx context.Context, log *slog.Logger, job *store.Job) {
 	outcome := "success"
 	if !res.Success {
 		outcome = "failure"
-		if job.Attempt >= p.cfg.MaxAttempts {
+		// A 429 or 503 may say when to come back. Honor that instead of our
+		// own backoff, but never wait longer than the backoff cap: a receiver
+		// shouldn't be able to park a delivery for a day (or forever) with
+		// one header. The attempt log records the header and what we did.
+		if res.RetryAfterHeader != "" {
+			if d, ok := parseRetryAfter(res.RetryAfterHeader, time.Now()); ok {
+				d = min(d, p.cfg.Backoff.Max)
+				res.RetryAfter = &d
+			}
+		}
+		switch {
+		case job.Attempt >= p.cfg.MaxAttempts:
 			res.Dead = true
-		} else {
+		case res.RetryAfter != nil:
+			res.RetryAt = time.Now().Add(*res.RetryAfter)
+		default:
 			res.RetryAt = time.Now().Add(p.cfg.Backoff.Delay(job.Attempt))
 		}
 	}
@@ -181,7 +194,8 @@ func (p *Pool) process(ctx context.Context, log *slog.Logger, job *store.Job) {
 		log.Warn("delivery dead-lettered", "err", res.Error)
 	default:
 		p.metrics.Retries.Inc()
-		log.Info("attempt failed, retry scheduled", "err", res.Error, "retry_at", res.RetryAt)
+		log.Info("attempt failed, retry scheduled", "err", res.Error, "retry_at", res.RetryAt,
+			"retry_after", res.RetryAfterHeader)
 	}
 }
 
@@ -227,6 +241,11 @@ func (p *Pool) attempt(ctx context.Context, job *store.Job) store.Result {
 	if !res.Success {
 		res.Error = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, printable(snippet))
 	}
+	if honorsRetryAfter(resp.StatusCode) {
+		if v := resp.Header.Get("Retry-After"); v != "" {
+			res.RetryAfterHeader = truncate(printable([]byte(v)), 128)
+		}
+	}
 	return res
 }
 
@@ -258,6 +277,13 @@ func (p *Pool) reapLoop(ctx context.Context) {
 func printable(b []byte) string {
 	s := strings.ToValidUTF8(string(bytes.TrimSpace(b)), "?")
 	return strings.ReplaceAll(s, "\x00", "")
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n], "")
 }
 
 func sleep(ctx context.Context, d time.Duration) {

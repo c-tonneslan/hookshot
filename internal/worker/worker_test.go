@@ -236,3 +236,114 @@ func TestGracefulShutdownDrainsInFlight(t *testing.T) {
 		}
 	}
 }
+
+// retryAfterServer fails the first request with status and Retry-After
+// header value, then succeeds.
+func retryAfterServer(t *testing.T, status int, header func() string) *httptest.Server {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			if v := header(); v != "" {
+				w.Header().Set("Retry-After", v)
+			}
+			http.Error(w, "slow down", status)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// deliverOnce runs one delivery through a fail-then-succeed server and
+// returns the finished delivery with its two-entry attempt log.
+func deliverOnce(t *testing.T, cfg worker.Config, srv *httptest.Server) store.Delivery {
+	t.Helper()
+	p, s := newPool(t, cfg)
+	ctx := context.Background()
+	_, _ = s.CreateEndpoint(ctx, store.Endpoint{URL: srv.URL, Secret: "k", MaxConcurrency: 1})
+	ev, _, _ := s.EnqueueEvent(ctx, "k1", "t", []byte(`{}`))
+	stop := runPool(p, s)
+	defer stop()
+	d := waitForStatus(t, s, ev.DeliveryIDs[0], store.StatusSucceeded)
+	if len(d.AttemptLog) != 2 {
+		t.Fatalf("attempt log has %d entries, want 2", len(d.AttemptLog))
+	}
+	return d
+}
+
+func attemptGap(d store.Delivery) time.Duration {
+	return d.AttemptLog[1].StartedAt.Sub(d.AttemptLog[0].StartedAt)
+}
+
+func TestRetryAfterSecondsIsHonoredAndLogged(t *testing.T) {
+	// Backoff alone would retry within ~10ms; the receiver asks for 1s.
+	srv := retryAfterServer(t, http.StatusTooManyRequests, func() string { return "1" })
+	cfg := testConfig()
+	cfg.Backoff = worker.Backoff{Base: 10 * time.Millisecond, Max: 5 * time.Second}
+	d := deliverOnce(t, cfg, srv)
+
+	if gap := attemptGap(d); gap < time.Second || gap > 3*time.Second {
+		t.Fatalf("retried %v after a 429 with Retry-After: 1; want about 1s", gap)
+	}
+	first := d.AttemptLog[0]
+	if first.RetryAfter == nil || *first.RetryAfter != "1" || first.RetryAfterMS == nil || *first.RetryAfterMS != 1000 {
+		t.Fatalf("attempt log retry_after = %v / %v ms, want \"1\" / 1000", deref(first.RetryAfter), derefInt(first.RetryAfterMS))
+	}
+	if d.AttemptLog[1].RetryAfter != nil {
+		t.Fatal("successful attempt should have no retry_after")
+	}
+}
+
+func TestRetryAfterDateIsClampedToMaxBackoff(t *testing.T) {
+	// An HTTP-date a minute away, but the policy caps waits at 500ms.
+	srv := retryAfterServer(t, http.StatusServiceUnavailable, func() string {
+		return time.Now().Add(time.Minute).UTC().Format(http.TimeFormat)
+	})
+	cfg := testConfig()
+	cfg.Backoff = worker.Backoff{Base: 10 * time.Millisecond, Max: 500 * time.Millisecond}
+	d := deliverOnce(t, cfg, srv)
+
+	if gap := attemptGap(d); gap < 500*time.Millisecond || gap > 2*time.Second {
+		t.Fatalf("retried %v after; want the 500ms cap", gap)
+	}
+	first := d.AttemptLog[0]
+	if first.RetryAfter == nil || first.RetryAfterMS == nil || *first.RetryAfterMS != 500 {
+		t.Fatalf("attempt log retry_after = %v / %v ms, want an HTTP-date / 500", deref(first.RetryAfter), derefInt(first.RetryAfterMS))
+	}
+}
+
+func TestRetryAfterIgnoredOnOtherStatuses(t *testing.T) {
+	srv := retryAfterServer(t, http.StatusInternalServerError, func() string { return "30" })
+	d := deliverOnce(t, testConfig(), srv)
+	if gap := attemptGap(d); gap > 2*time.Second {
+		t.Fatalf("retried %v after a 500; Retry-After should only apply to 429 and 503", gap)
+	}
+	if d.AttemptLog[0].RetryAfter != nil {
+		t.Fatalf("retry_after recorded for a 500: %q", *d.AttemptLog[0].RetryAfter)
+	}
+}
+
+func TestUnparseableRetryAfterFallsBackToBackoff(t *testing.T) {
+	srv := retryAfterServer(t, http.StatusTooManyRequests, func() string { return "in a bit" })
+	d := deliverOnce(t, testConfig(), srv)
+	if gap := attemptGap(d); gap > 2*time.Second {
+		t.Fatalf("retried %v after; an unparseable Retry-After should use the normal backoff", gap)
+	}
+	first := d.AttemptLog[0]
+	if first.RetryAfter == nil || *first.RetryAfter != "in a bit" || first.RetryAfterMS != nil {
+		t.Fatalf("attempt log retry_after = %v / %v ms, want the raw header and no honored delay", deref(first.RetryAfter), derefInt(first.RetryAfterMS))
+	}
+}
+
+func deref(s *string) any {
+	if s == nil {
+		return nil
+	}
+	return *s
+}
+
+func derefInt(n *int64) any {
+	if n == nil {
+		return nil
+	}
+	return *n
+}
