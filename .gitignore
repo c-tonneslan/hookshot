@@ -1,0 +1,6 @@
+/bin/
+/hookshot
+/receiver
+*.test
+coverage.out
+/loadtest/results/*.json
