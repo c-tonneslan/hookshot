@@ -184,7 +184,8 @@ The duplicates are at-least-once delivery working as designed: stalled acks and 
 - **hookshot:** `WORKERS=64`, endpoint `max_concurrency=64`.
 - **API latency** comes from k6. **Delivery latency** is enqueue to 2xx at the receiver, computed in Postgres from `completed_at - created_at` over every delivery in the step. **Throughput** is deliveries divided by the time from the first enqueue to the last completion.
 - No request failed in any step.
-- The 1-endpoint rows were re-run after the LISTEN/NOTIFY change (one fresh stack, steps run in order). The 4-endpoint rows are from before it and weren't re-run. Under sustained load workers are never idle, so wakeups shouldn't matter there; the comparison below backs that up for one endpoint.
+- The 1-endpoint rows were re-run after the LISTEN/NOTIFY change (one fresh stack, steps run in order). The 4-endpoint rows are from before it and weren't re-run.
+- These are single runs. Delivery p99 in particular varies a lot from run to run on this machine: across 18 repeated runs of the 500/s step it ranged from 2.7 ms to 891 ms. See the repeated-run comparison below.
 
 | Step | API p50 | API p99 | Deliveries | Delivery throughput | Delivery p50 | Delivery p99 |
 |---|---|---|---|---|---|---|
@@ -194,7 +195,7 @@ The duplicates are at-least-once delivery working as designed: stalled acks and 
 | 4 endpoints, 500 events/s (2,000 deliveries/s) *(before LISTEN/NOTIFY)* | 0.66 ms | 8.2 ms | 120,004 | **1,998/s** (keeps up) | 2.4 ms | 106 ms |
 | 4 endpoints, 1,000 events/s (4,000 deliveries/s) *(before LISTEN/NOTIFY)* | 1.33 ms | 1.33 s | 234,664 | **2,734/s** (saturated) | 16.4 s | 25.8 s |
 
-**Before/after LISTEN/NOTIFY under load.** To separate the change from run-to-run noise, I ran the previous commit through the same steps right after, on the same machine:
+**Before/after LISTEN/NOTIFY under load.** My first comparison was one run each: the previous commit and then this one, through the same steps on the same machine.
 
 | Step | Delivery p50 before → after | Delivery p99 before → after | Throughput before → after |
 |---|---|---|---|
@@ -203,7 +204,43 @@ The duplicates are at-least-once delivery working as designed: stalled acks and 
 | 1 endpoint, 2,000 events/s (after the steps above) | | | 1,499/s → 1,433/s |
 | 1 endpoint, 2,000 events/s (fresh stack) | | | 1,300/s → 1,310/s |
 
-The median delivery got faster, because a worker that finishes a job passes the wakeup on instead of sleeping until its next poll. The 500/s p99 got worse in this run (6.6 → 15 ms) and I haven't tracked down why. My guess is the burstier wake chain, but one run each isn't enough to say. Saturated throughput didn't change measurably: the two 2,000/s pairs moved in opposite directions by much less than the spread between runs of the same code, which was 1,300 to 1,499/s (about 15%).
+Saturated throughput didn't change measurably. The two 2,000/s pairs moved in opposite directions by much less than the spread between runs of the same code, which was 1,300 to 1,499/s (about 15%). The 500/s p99 looked like a regression (6.6 → 15 ms), so I re-ran that step many times.
+
+**The 500/s p99 "regression" was noise.** I re-ran the 1-endpoint, 500 events/s step 18 times: 9 runs on `7f4e4da` (before) and 9 on the LISTEN/NOTIFY code (after), in alternating order (A B B A ...) so that drift over the session hits both sides equally.
+- **Stack:** a fresh compose stack for every run, with only Postgres, hookshot, and the receiver. `WORKERS=64`, `max_concurrency=64`, and the receiver never fails.
+- **Duration:** 60s per run, 30,000 deliveries each.
+- **Hardware:** same as above. Apple M4 Pro (14 cores), 24 GB RAM, and a Docker Desktop 28.4 VM with 14 CPUs and 7.65 GiB.
+- **CPU:** container CPU comes from Docker's cumulative per-container counters, averaged over the k6 window. 100% is one core.
+
+| Delivery latency (9 runs each) | Before: median (range) | After: median (range) | Mann-Whitney U, two-sided p |
+|---|---|---|---|
+| p50 | 2.17 ms (2.07 to 2.24) | **0.86 ms** (0.84 to 0.91) | < 0.001 |
+| p95 | 4.67 ms (4.54 to 6.75) | **1.19 ms** (1.08 to 268) | 0.048 |
+| p99 | 7.9 ms (6.8 to 53) | 5.1 ms (2.7 to 891) | 0.22 (no difference) |
+| p99.9 | 27 ms (15 to 325) | 27 ms (11 to 1,076) | 0.93 |
+| max | 75 ms (50 to 530) | 86 ms (33 to 1,247) | 0.93 |
+| Postgres CPU | 39% (36 to 45) | 40% (38 to 50) | 0.54 |
+| hookshot CPU | 19.9% (18.8 to 20.7) | 20.8% (20.0 to 21.7) | 0.007 |
+
+The p99 swings by more than 100x between runs of the *same* code: 2.7 to 891 ms after, and 6.8 to 53 ms before. A single run can land anywhere in that range, so the original 6.6 vs 15 ms pair says nothing about the change.
+
+The tail comes from stalls that hit both versions. In the bad runs, deliveries stop for 0.3 to 1.2 s while the API keeps accepting events. During one of these stalls (on the old code), Postgres logged dozens of claim and complete statements taking 100 to 340 ms, all `waiting for ShareLock on transaction`. Every claim and every completion for an endpoint updates that endpoint's single `endpoint_state` row. A transaction holds that row lock until its commit is flushed to WAL, so one slow flush on Docker Desktop's virtual disk makes every worker queue behind it. The smaller blips every ~10s come from the same source.
+
+To confirm this, I repeated the comparison with `synchronous_commit=off`. That is a diagnostic only, not a recommended setting: commits stop waiting for the WAL flush, so a slow flush no longer holds the row lock. Each version ran 4 times, alternating as before:
+
+| Delivery latency (4 runs each, `synchronous_commit=off`) | Before: median (range) | After: median (range) | Mann-Whitney U, two-sided p |
+|---|---|---|---|
+| p50 | 1.94 ms (1.65 to 2.06) | **0.68 ms** (0.64 to 0.88) | 0.029 |
+| p95 | 4.47 ms (4.37 to 4.51) | **1.35 ms** (1.18 to 1.49) | 0.029 |
+| p99 | 6.41 ms (6.38 to 6.47) | **2.23 ms** (1.76 to 2.62) | 0.029 |
+| p99.9 | 9.5 ms (8.6 to 9.8) | 5.8 ms (3.4 to 9.0) | 0.057 |
+| max | 15.8 ms (13.6 to 52) | 14.9 ms (5.1 to 22.5) | 0.69 |
+
+With the flush stalls removed, no lock waits or slow statements were logged. The run-to-run spread collapses, and LISTEN/NOTIFY is faster at every percentile through p99. The p = 0.029 is the smallest value possible with 4 runs per side: every "after" run beat every "before" run. The old code's p99 sits at ~6.4 ms, which is what 64 workers each polling every 50 to 100ms gives you. The new code's p99 is set by the wake round trip instead.
+
+The conclusion is that there is no latency regression. LISTEN/NOTIFY lowered delivery p50 to p99 at 500/s. The tail beyond p99 on this setup is set by commit-flush stalls in the Docker VM, which hit the old code just as hard. hookshot uses slightly more CPU (about 1 point of one core, 20.8% vs 19.9%). This is consistent with the wake handoffs, and Postgres CPU is unchanged.
+
+The single hot `endpoint_state` row is a real weakness, though: it turns one slow commit into a stall for the whole endpoint. "What I'd do next" lists ways to take it off the hot path.
 
 ### Idle cost and idle-to-delivery latency (`loadtest/idle.sh`)
 
@@ -338,7 +375,7 @@ deploy              Prometheus config, Grafana provisioning + dashboard
 ## Not done / what I'd do next
 
 - **Retention.** Succeeded deliveries and attempt logs are kept forever. A real deployment needs a cleanup job, or time-partitioned tables.
-- **Per-endpoint throughput ceiling.** Every claim and completion for an endpoint updates that endpoint's `endpoint_state` row, which caps a single endpoint at roughly 1.3k to 1.5k deliveries/s here. Sharding the slot counter (N rows per endpoint) or keeping slots in process memory with a looser cross-process limit would raise it.
+- **Per-endpoint throughput ceiling.** Every claim and completion for an endpoint updates that endpoint's `endpoint_state` row, which caps a single endpoint at roughly 1.3k to 1.5k deliveries/s here. It also makes the delivery tail depend on commit latency: one slow WAL flush while a transaction holds that row stalls every claim and completion for the endpoint (see the repeated-run comparison in Results). Sharding the slot counter (N rows per endpoint) or keeping slots in process memory with a looser cross-process limit would raise it.
 - **SSRF protection.** Endpoint URLs aren't checked against private address ranges. A multi-tenant deployment would need that.
 - **Smarter retry policy.** Treat `410 Gone` as "disable this endpoint".
 - No UI, no multi-tenancy, no hosted deploy (out of scope by design).
