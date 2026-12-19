@@ -5,6 +5,7 @@ A webhook delivery service in Go, backed only by Postgres. You register endpoint
 I built it to practice the things that matter in backend systems: queues, retries, idempotency, at-least-once delivery, observability, and how a system behaves under load and failure. Every number below came from actually running it.
 
 - **Queue in Postgres**: `FOR UPDATE SKIP LOCKED` plus leases. No Redis or Kafka.
+- **LISTEN/NOTIFY wakeups**: idle workers sleep until Postgres tells them there's work, with a polling fallback, so an idle instance costs the database almost nothing.
 - **Retries**: exponential backoff with jitter, a max-attempts dead-letter state, and replay.
 - **Per-endpoint concurrency limit** (strict across processes) and a **circuit breaker**.
 - **HMAC-SHA256 signatures** with a timestamp, so captured requests can't be replayed.
@@ -66,6 +67,7 @@ stateDiagram-v2
 3. The worker POSTs the payload with a per-attempt timeout and these headers: `Hookshot-Signature`, `Idempotency-Key`, `Hookshot-Event-Id`, `Hookshot-Delivery-Id`, `Hookshot-Attempt`.
 4. Complete is another single statement. It is guarded by the lease token. It records the attempt, sets the next state, frees the slot, and updates the circuit breaker.
 5. A **reaper** periodically moves `in_flight` rows with an expired lease back to `pending`. This is how work held by a crashed worker comes back.
+6. A worker whose claim comes back empty goes to sleep until it's woken by a Postgres `NOTIFY` (sent on enqueue, replay, requeue, and when a retry or circuit cooldown comes due) or by the fallback poll. See [Waking idle workers](#waking-idle-workers-listennotify-with-a-polling-fallback).
 
 No in-memory queue sits between Postgres and the workers. Every job is either in the table or leased to a live worker, so a crash can't lose a job that was "handed off" in memory.
 
@@ -76,7 +78,7 @@ No in-memory queue sits between Postgres and the workers. Every job is either in
 - **One system to run.** The events have to be stored durably anyway. With the queue in the same database, publishing an event and enqueuing its deliveries happen in one transaction. That avoids the dual-write problem (the event saved but the queue push lost, or the reverse) without needing an outbox.
 - **SKIP LOCKED was built for this.** Concurrent consumers each grab a different row without blocking, and the database handles locking, crash recovery, and durability.
 - **The queue can be queried.** "Show me every dead delivery for endpoint 7" is a SQL query, and so are the attempt history, replay, and queue depth.
-- **The cost is throughput.** Postgres won't match Kafka's millions of messages per second, and polling adds a little latency and idle load. The load test below shows where the limits are on a laptop. For a webhook service, where each message costs an HTTP round trip to someone else's server, a few thousand deliveries per second per database is a reasonable ceiling. If I needed more, I'd partition the queue by endpoint, or move to a log-based broker and keep Postgres for state.
+- **The cost is throughput.** Postgres won't match Kafka's millions of messages per second. The load test below shows where the limits are on a laptop. For a webhook service, where each message costs an HTTP round trip to someone else's server, a few thousand deliveries per second per database is a reasonable ceiling. If I needed more, I'd partition the queue by endpoint, or move to a log-based broker and keep Postgres for state.
 
 ### Why at-least-once and not exactly-once
 
@@ -96,6 +98,17 @@ After failed attempt *n*, the delay is drawn uniformly from `[c/2, c]`, where `c
 ### Leases instead of long transactions
 
 One option is to hold the row lock (an open transaction) for the whole HTTP call. That would make crash recovery automatic, but it ties up a database connection for up to `ATTEMPT_TIMEOUT` per in-flight delivery. hookshot commits the claim right away and protects the job with a lease (`LEASE`, which must be longer than `ATTEMPT_TIMEOUT`). The cost is that recovering from a crash takes up to one lease period rather than happening instantly.
+
+### Waking idle workers: LISTEN/NOTIFY with a polling fallback
+
+The first version had every idle worker poll the queue every 100ms. With 32 workers that's ~320 claim queries a second, around 410 committed transactions a second and 12% of a core on an idle Postgres, and a fresh event still waited for whichever worker polled next. Now ([`internal/worker/wake.go`](internal/worker/wake.go), [`internal/store/notify.go`](internal/store/notify.go)):
+
+- **Idle workers block on a token**, not a timer. One token wakes one worker. A worker that claims a job passes the token on, because there may be more, so a burst ramps the pool up one claim at a time and the first worker that finds nothing ends the chain. A single event doesn't stampede 32 workers into 32 claim queries.
+- **Tokens come from `NOTIFY`** on a per-schema channel (`hookshot:public`), so every process sharing the queue hears it. Enqueue, replay, and the reaper's requeues send "work is claimable now". A scheduled retry, or a circuit breaker opening, sends the time the work *becomes* claimable, and each listener arms a timer for it, so retries still fire on time without anyone polling.
+- **Due times are in the database's clock.** Claims compare `next_attempt_at` with Postgres's `now()`, so each notification also carries Postgres's clock at send time, and the listener shifts the due time by the observed offset. Before I added this, a test failed intermittently: the Docker VM's clock lagged the host by a few ms, a retry timer fired "on time", the claim found nothing, and the delivery waited for the fallback poll.
+- **`NOTIFY` is sent outside the enqueue transaction**, by one coalescing goroutine per process. Postgres serializes the commits of every transaction that notifies, so a `NOTIFY` inside each enqueue would put a global lock on the hot path. Instead, one statement goes out per burst, carrying every wakeup requested since the last one.
+- **The poll stays, as a fallback.** Notifications can be lost: the process can crash between commit and `NOTIFY`, the listener connection can drop. So each process still wakes one worker every `FALLBACK_POLL_INTERVAL` (1s) while listening, and every `POLL_INTERVAL` (100ms) while it isn't. A lost notification delays a delivery by up to a second. It can't strand it.
+- **Reconnection.** The `LISTEN` connection is taken out of the pool, pinged after 30s of quiet so a dead TCP connection gets noticed, and reconnected with backoff (100ms up to 5s). Each (re)connect wakes a worker to pick up anything that arrived while it was down. `hookshot_listener_connected` and `hookshot_listener_reconnects_total` show its state.
 
 ### Per-endpoint concurrency and the circuit breaker
 
@@ -123,6 +136,8 @@ The first version capped out far below what the hardware could do. Each fix is i
 | Crash on the very last attempt | Reaper dead-letters it instead of retrying forever | `TestReapDeadLettersWhenOutOfAttempts` |
 | Endpoint keeps failing | Circuit opens; its deliveries wait instead of burning attempts | `TestCircuitBreakerOpensAndResets` |
 | One slow endpoint | Capped at `max_concurrency` slots; other endpoints keep flowing | `TestPerEndpointConcurrencyLimitIsStrict` |
+| Wakeup notification lost (crash before `NOTIFY`, dropped listener) | Fallback poll claims the work within `FALLBACK_POLL_INTERVAL` | `TestFallbackPollDeliversWhenNotificationsAreLost` |
+| `LISTEN` connection killed | Polls every `POLL_INTERVAL` while down; reconnects with backoff, then wakes a worker to catch up | `TestListenerReconnectsAfterConnectionLoss` |
 | Producer retries a POST | Unique idempotency key: original event returned, nothing re-enqueued | `TestEnqueueIsIdempotent`, `TestEventLifecycle` |
 | Deploy / SIGTERM | Readiness fails, HTTP drains, in-flight attempts finish and are recorded | `TestGracefulShutdownDrainsInFlight`, chaos test (clean exit on SIGTERM) |
 | Several instances start at once | Migrations serialized with an advisory lock | `store.Migrate` |
@@ -169,19 +184,50 @@ The duplicates are at-least-once delivery working as designed: stalled acks and 
 - **hookshot:** `WORKERS=64`, endpoint `max_concurrency=64`.
 - **API latency** comes from k6. **Delivery latency** is enqueue to 2xx at the receiver, computed in Postgres from `completed_at - created_at` over every delivery in the step. **Throughput** is deliveries divided by the time from the first enqueue to the last completion.
 - No request failed in any step.
+- The 1-endpoint rows were re-run after the LISTEN/NOTIFY change (one fresh stack, steps run in order). The 4-endpoint rows are from before it and weren't re-run. Under sustained load workers are never idle, so wakeups shouldn't matter there; the comparison below backs that up for one endpoint.
 
 | Step | API p50 | API p99 | Deliveries | Delivery throughput | Delivery p50 | Delivery p99 |
 |---|---|---|---|---|---|---|
-| 1 endpoint, 500 events/s | 0.68 ms | 4.6 ms | 30,001 | **500/s** (keeps up) | 2.2 ms | 7.2 ms |
-| 1 endpoint, 1,000 events/s | 0.57 ms | 7.5 ms | 59,956 | **999/s** (keeps up) | 1.4 ms | 62.6 ms |
-| 1 endpoint, 2,000 events/s | 0.89 ms | 452 ms | 119,109 | **1,284/s** (saturated) | 12.4 s | 32.7 s |
-| 4 endpoints, 500 events/s (2,000 deliveries/s) | 0.66 ms | 8.2 ms | 120,004 | **1,998/s** (keeps up) | 2.4 ms | 106 ms |
-| 4 endpoints, 1,000 events/s (4,000 deliveries/s) | 1.33 ms | 1.33 s | 234,664 | **2,734/s** (saturated) | 16.4 s | 25.8 s |
+| 1 endpoint, 500 events/s | 0.69 ms | 6.0 ms | 30,001 | **500/s** (keeps up) | 0.9 ms | 15.0 ms |
+| 1 endpoint, 1,000 events/s | 0.55 ms | 5.9 ms | 60,001 | **1,000/s** (keeps up) | 0.7 ms | 66.4 ms |
+| 1 endpoint, 2,000 events/s | 0.92 ms | 17.7 ms | 119,917 | **1,433/s** (saturated) | 17.1 s | 23.7 s |
+| 4 endpoints, 500 events/s (2,000 deliveries/s) *(before LISTEN/NOTIFY)* | 0.66 ms | 8.2 ms | 120,004 | **1,998/s** (keeps up) | 2.4 ms | 106 ms |
+| 4 endpoints, 1,000 events/s (4,000 deliveries/s) *(before LISTEN/NOTIFY)* | 1.33 ms | 1.33 s | 234,664 | **2,734/s** (saturated) | 16.4 s | 25.8 s |
+
+**Before/after LISTEN/NOTIFY under load.** To separate the change from run-to-run noise, I ran the previous commit through the same steps right after, on the same machine:
+
+| Step | Delivery p50 before → after | Delivery p99 before → after | Throughput before → after |
+|---|---|---|---|
+| 1 endpoint, 500 events/s | 2.2 ms → 0.9 ms | 6.6 ms → 15.0 ms | 500/s → 500/s |
+| 1 endpoint, 1,000 events/s | 1.4 ms → 0.7 ms | 61.0 ms → 66.4 ms | 1,000/s → 1,000/s |
+| 1 endpoint, 2,000 events/s (after the steps above) | | | 1,499/s → 1,433/s |
+| 1 endpoint, 2,000 events/s (fresh stack) | | | 1,300/s → 1,310/s |
+
+The median delivery got faster, because a worker that finishes a job passes the wakeup on instead of sleeping until its next poll. The 500/s p99 got worse in this run (6.6 → 15 ms) and I haven't tracked down why. My guess is the burstier wake chain, but one run each isn't enough to say. Saturated throughput didn't change measurably: the two 2,000/s pairs moved in opposite directions by much less than the spread between runs of the same code, which was 1,300 to 1,499/s (about 15%).
+
+### Idle cost and idle-to-delivery latency (`loadtest/idle.sh`)
+
+This is the case LISTEN/NOTIFY is for: no traffic, then the occasional event.
+- **Idle load:** 30s with no traffic at all, measured inside the Postgres container. Committed transactions per second come from `pg_stat_database`, and CPU from the container's cgroup `cpu.stat`.
+- **Latency:** 60 events, one every 0.5s, so each one arrives to idle workers. Measured enqueue to 2xx at the receiver, in Postgres.
+- **Setup:** compose stack with only Postgres, hookshot, and the receiver (which never fails). Same machine as above. "Before" is the previous commit, where every idle worker polled every 50 to 100ms.
+
+| Workers | Version | Idle commits/s | Idle Postgres CPU | Delivery p50 | p90 | p99 | max |
+|---|---|---|---|---|---|---|---|
+| 32 (default) | before, run 1 | 411 | 12.4% | 6.6 ms | 10.4 ms | 12.3 ms | 12.4 ms |
+| 32 (default) | before, run 2 | 421 | 13.5% | 5.6 ms | 10.0 ms | 15.5 ms | 17.3 ms |
+| 32 (default) | **after**, run 1 | **2.8** | **0.96%** | 5.9 ms | 7.2 ms | 10.0 ms | 10.6 ms |
+| 32 (default) | **after**, run 2 | **5.3** | **1.1%** | 5.3 ms | 6.4 ms | 7.5 ms | 7.6 ms |
+| 4 | before | 53 | 4.0% | 16.5 ms | 35.2 ms | 54.9 ms | 56.6 ms |
+| 4 | **after** | **3.2** | **1.5%** | **5.8 ms** | 7.3 ms | 11.5 ms | 11.7 ms |
+
+- **Idle database load dropped about 100x**, from ~415 to 3 to 5 commits a second, and from 12 to 13% of a core to about 1%. What's left is the fallback poll (one claim per second per process), the reaper, and the queue-depth metric. It no longer grows with `WORKERS`.
+- **Idle-to-delivery latency improved less than I expected with 32 workers.** With 32 staggered pollers, one of them polled every ~2 to 3ms anyway, so the p50 barely moved (5.6 to 6.6 ms → 5.3 to 5.9 ms). What did shrink was the tail (p99 12 to 15 ms → 7.5 to 10 ms). The floor of ~5ms is mostly the HTTP round trip to the receiver plus recording the result, through Docker's network. With fewer workers, polling's latency shows: at 4 workers the p50 went from 16.5 ms to 5.8 ms and the p99 from 55 ms to 11.5 ms. Now latency doesn't depend on the worker count.
 
 What the numbers show:
 
 - **Intake stays fast while delivery saturates.** At 2,000 events/s, publishing still has sub-millisecond p50 latency. Events are durable in Postgres right away, and the backlog drains once the burst ends. Backpressure here comes from queue depth (graphed in Grafana), not from rejected requests.
-- **A single endpoint tops out around 1.3k deliveries/s.** Every claim and completion for an endpoint updates its one `endpoint_state` row (the slot counter and breaker), so those updates are serialized. Spreading the same load over 4 endpoints nearly doubles total throughput, which confirms the per-endpoint row is the limit and the worker pool isn't. For webhooks this is usually fine, since few receivers can absorb more than 1,000 requests/s anyway. "What I'd do next" lists ways to lift it.
+- **A single endpoint tops out around 1.3k to 1.5k deliveries/s.** Every claim and completion for an endpoint updates its one `endpoint_state` row (the slot counter and breaker), so those updates are serialized. Spreading the same load over 4 endpoints nearly doubles total throughput, which confirms the per-endpoint row is the limit and the worker pool isn't. For webhooks this is usually fine, since few receivers can absorb more than 1,000 requests/s anyway. "What I'd do next" lists ways to lift it.
 - **The total ceiling is somewhere around 2.7k to 3.7k deliveries/s on this setup, and it varies from run to run.** The 60s step above saturated at 2,734/s. A shorter 30s exploratory run at the same rate reached 3,712/s, and a later 25s burst kept up with 4,000/s. The table state seems to matter: how many rows have built up and when autovacuum last ran. I haven't profiled the aggregate limit carefully. In spot checks Postgres was always the busiest container, using several cores, and each delivery costs two write statements.
 
 To reproduce, see [Load test](#load-test) below. Each step's raw k6 summary is written to `loadtest/results/`.
@@ -248,7 +294,10 @@ If `API_KEY` is set, `/v1/*` requires `Authorization: Bearer <key>`.
 | `MAX_ATTEMPTS` | 12 | then dead |
 | `BACKOFF_BASE` / `BACKOFF_MAX` | 1s / 1h | |
 | `BREAKER_THRESHOLD` / `BREAKER_COOLDOWN` | 10 / 30s | |
-| `POLL_INTERVAL` / `REAP_INTERVAL` | 100ms / 5s | |
+| `LISTEN_NOTIFY` | true | wake idle workers with Postgres LISTEN/NOTIFY |
+| `FALLBACK_POLL_INTERVAL` | 1s | idle poll per process while notifications work |
+| `POLL_INTERVAL` | 100ms | idle poll per process while they don't (disabled, or reconnecting) |
+| `REAP_INTERVAL` | 5s | |
 | `SHUTDOWN_GRACE` | 30s | max drain time on SIGTERM |
 | `LOG_LEVEL` | info | |
 
@@ -267,6 +316,7 @@ Without `DATABASE_URL`, the Postgres-backed tests skip themselves and only unit 
 ```sh
 RECEIVER_FAIL_RATE=0 RECEIVER_STALL_RATE=0 WORKERS=64 docker compose up -d --build
 RATE=1000 DURATION=60s ./loadtest/run.sh
+./loadtest/idle.sh   # idle DB load, then 60 events at 2/s for idle-to-delivery latency
 ```
 
 ## Layout
@@ -287,9 +337,8 @@ deploy              Prometheus config, Grafana provisioning + dashboard
 
 ## Not done / what I'd do next
 
-- **LISTEN/NOTIFY wakeups.** Idle workers poll every 100ms. NOTIFY on enqueue would cut idle load and the extra latency at low traffic.
 - **Retention.** Succeeded deliveries and attempt logs are kept forever. A real deployment needs a cleanup job, or time-partitioned tables.
-- **Per-endpoint throughput ceiling.** Every claim and completion for an endpoint updates that endpoint's `endpoint_state` row, which caps a single endpoint at roughly 1.3k deliveries/s here. Sharding the slot counter (N rows per endpoint) or keeping slots in process memory with a looser cross-process limit would raise it.
+- **Per-endpoint throughput ceiling.** Every claim and completion for an endpoint updates that endpoint's `endpoint_state` row, which caps a single endpoint at roughly 1.3k to 1.5k deliveries/s here. Sharding the slot counter (N rows per endpoint) or keeping slots in process memory with a looser cross-process limit would raise it.
 - **SSRF protection.** Endpoint URLs aren't checked against private address ranges. A multi-tenant deployment would need that.
 - **Smarter retry policy.** Treat `410 Gone` as "disable this endpoint".
 - No UI, no multi-tenancy, no hosted deploy (out of scope by design).
