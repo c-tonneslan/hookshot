@@ -342,3 +342,7 @@ deploy              Prometheus config, Grafana provisioning + dashboard
 - **SSRF protection.** Endpoint URLs aren't checked against private address ranges. A multi-tenant deployment would need that.
 - **Smarter retry policy.** Treat `410 Gone` as "disable this endpoint".
 - No UI, no multi-tenancy, no hosted deploy (out of scope by design).
+
+## License
+
+MIT
