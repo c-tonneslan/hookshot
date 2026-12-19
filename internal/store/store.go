@@ -204,22 +204,18 @@ func (s *Store) Replay(ctx context.Context, id int64) error {
 	return ErrConflict
 }
 
-// QueueDepth counts deliveries that are not yet succeeded, by status.
+// QueueDepth counts deliveries that are not yet succeeded, by status. Each
+// count is served by that status's partial index, so it stays cheap as
+// succeeded rows pile up.
 func (s *Store) QueueDepth(ctx context.Context) (map[string]int64, error) {
-	depth := map[string]int64{StatusPending: 0, StatusInFlight: 0, StatusDead: 0}
-	rows, err := s.pool.Query(ctx, `
-		SELECT status, count(*) FROM deliveries WHERE status <> 'succeeded' GROUP BY status`)
+	var pending, inFlight, dead int64
+	err := s.pool.QueryRow(ctx, `
+		SELECT (SELECT count(*) FROM deliveries WHERE status = 'pending'),
+		       (SELECT count(*) FROM deliveries WHERE status = 'in_flight'),
+		       (SELECT count(*) FROM deliveries WHERE status = 'dead')`,
+	).Scan(&pending, &inFlight, &dead)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var status string
-		var n int64
-		if err := rows.Scan(&status, &n); err != nil {
-			return nil, err
-		}
-		depth[status] = n
-	}
-	return depth, rows.Err()
+	return map[string]int64{StatusPending: pending, StatusInFlight: inFlight, StatusDead: dead}, nil
 }

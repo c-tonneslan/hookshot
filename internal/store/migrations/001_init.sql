@@ -48,12 +48,27 @@ CREATE TABLE deliveries (
     UNIQUE (event_id, endpoint_id)
 );
 
--- Workers scan this to find due work, oldest first.
+-- Workers walk this in order to find due work, oldest first, and stop at the
+-- first eligible row. It must be the only index covering pending rows: an
+-- earlier (status) index let the planner fetch *every* pending row and sort
+-- them on each claim, which collapsed throughput once a backlog built up.
 CREATE INDEX deliveries_due_idx ON deliveries (next_attempt_at) WHERE status = 'pending';
 -- The reaper scans this to find leases held by dead workers.
 CREATE INDEX deliveries_lease_idx ON deliveries (lease_expires_at) WHERE status = 'in_flight';
--- Queue-depth metric; succeeded rows are the bulk of the table and are excluded.
-CREATE INDEX deliveries_open_status_idx ON deliveries (status) WHERE status <> 'succeeded';
+-- Counting dead letters for the queue-depth metric without a full scan.
+CREATE INDEX deliveries_dead_idx ON deliveries (id) WHERE status = 'dead';
+
+-- Every delivery is updated at least twice (claim, complete), and each update
+-- leaves a dead row version and dead index entries for the claim scan to step
+-- over. Vacuum the queue after ~1% churn instead of the default 20%.
+ALTER TABLE deliveries SET (
+    autovacuum_vacuum_scale_factor = 0.01,
+    autovacuum_analyze_scale_factor = 0.01,
+    autovacuum_vacuum_cost_delay = 0
+);
+-- Four rows updated thousands of times a second: leave room on each page so
+-- updates stay HOT (in-page) and get pruned without waiting for vacuum.
+ALTER TABLE endpoint_state SET (fillfactor = 20);
 
 CREATE TABLE delivery_attempts (
     id          BIGSERIAL PRIMARY KEY,
