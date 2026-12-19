@@ -336,3 +336,96 @@ func assertInFlight(t *testing.T, pool *pgxpool.Pool, want int) {
 		t.Fatalf("total endpoint_state.in_flight = %d, want %d", got, want)
 	}
 }
+
+func TestWakeupsReachListener(t *testing.T) {
+	s, _ := setup(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	l, err := s.Listen(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close(context.Background()) //nolint:errcheck // test cleanup
+
+	// Quiet connection: Wait times out, pings, and reports no notification.
+	if _, err := l.Wait(ctx, 50*time.Millisecond); !errors.Is(err, store.ErrNoNotification) {
+		t.Fatalf("Wait on a quiet channel = %v, want ErrNoNotification", err)
+	}
+
+	go s.RunNotifier(ctx)
+
+	// Enqueueing an event that has a delivery wakes listeners for "now".
+	mustEndpoint(t, s, 4)
+	mustEnqueue(t, s, "k1")
+	at, err := l.Wait(ctx, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !at.IsZero() {
+		t.Fatalf("enqueue wakeup due at %v, want now (zero time)", at)
+	}
+
+	// A wakeup for later carries its due time (rounded up to 10ms).
+	later := time.Now().Add(time.Hour)
+	s.Wake(later)
+	at, err = l.Wait(ctx, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if at.Before(later.Truncate(time.Millisecond)) || at.Sub(later) > 100*time.Millisecond {
+		t.Fatalf("future wakeup due at %v, want %v (rounded up to 10ms, plus clock offset)", at, later)
+	}
+}
+
+func TestRetryAndReplayRequestWakeups(t *testing.T) {
+	s, pool := setup(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mustEndpoint(t, s, 4)
+	ev := mustEnqueue(t, s, "k1")
+
+	l, err := s.Listen(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close(context.Background()) //nolint:errcheck // test cleanup
+	go s.RunNotifier(ctx)
+	next := func() time.Time {
+		t.Helper()
+		at, err := l.Wait(ctx, 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return at
+	}
+
+	// A failed attempt scheduled for retry wakes listeners when it's due.
+	// (Notifications from one batch arrive in order, so the enqueue's "now"
+	// wakeup, if it's still pending, comes first.)
+	retryAt := time.Now().Add(time.Minute)
+	job := mustClaim(t, s)
+	if _, err := s.Complete(ctx, job, store.Result{Error: "HTTP 500", StatusCode: 500, StartedAt: time.Now(), RetryAt: retryAt}, breaker); err != nil {
+		t.Fatal(err)
+	}
+	at := next()
+	if at.IsZero() {
+		at = next()
+	}
+	if at.Before(retryAt.Truncate(time.Millisecond)) || at.Sub(retryAt) > 100*time.Millisecond {
+		t.Fatalf("retry wakeup due at %v, want %v", at, retryAt)
+	}
+
+	// Succeed it (no wakeup), then replay it: that wakes listeners for now.
+	forceDue(t, pool, ev.DeliveryIDs[0])
+	job = mustClaim(t, s)
+	if _, err := s.Complete(ctx, job, store.Result{Success: true, StatusCode: 200, StartedAt: time.Now()}, breaker); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Replay(ctx, ev.DeliveryIDs[0]); err != nil {
+		t.Fatal(err)
+	}
+	if at := next(); !at.IsZero() {
+		t.Fatalf("replay wakeup due at %v, want now", at)
+	}
+}

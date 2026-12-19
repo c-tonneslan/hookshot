@@ -32,10 +32,11 @@ var (
 )
 
 type Store struct {
-	pool *pgxpool.Pool
+	pool     *pgxpool.Pool
+	notifier *notifier
 }
 
-func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
+func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool, notifier: newNotifier()} }
 
 func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
 
@@ -116,7 +117,13 @@ func (s *Store) EnqueueEvent(ctx context.Context, key, eventType string, payload
 	if err != nil {
 		return Event{}, false, err
 	}
-	return ev, true, tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return Event{}, false, err
+	}
+	if len(ev.DeliveryIDs) > 0 {
+		s.Wake(time.Time{})
+	}
+	return ev, true, nil
 }
 
 func (s *Store) eventByKey(ctx context.Context, key string) (Event, error) {
@@ -192,6 +199,7 @@ func (s *Store) Replay(ctx context.Context, id int64) error {
 		return err
 	}
 	if tag.RowsAffected() == 1 {
+		s.Wake(time.Time{})
 		return nil
 	}
 	var exists bool

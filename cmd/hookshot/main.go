@@ -43,12 +43,14 @@ func loadConfig() (envConfig, error) {
 		APIKey:        e.str("API_KEY", ""),
 		ShutdownGrace: e.dur("SHUTDOWN_GRACE", 30*time.Second),
 		Worker: worker.Config{
-			Concurrency:    e.int("WORKERS", 32),
-			AttemptTimeout: e.dur("ATTEMPT_TIMEOUT", 10*time.Second),
-			Lease:          e.dur("LEASE", 60*time.Second),
-			PollInterval:   e.dur("POLL_INTERVAL", 100*time.Millisecond),
-			ReapInterval:   e.dur("REAP_INTERVAL", 5*time.Second),
-			MaxAttempts:    e.int("MAX_ATTEMPTS", 12),
+			Concurrency:          e.int("WORKERS", 32),
+			AttemptTimeout:       e.dur("ATTEMPT_TIMEOUT", 10*time.Second),
+			Lease:                e.dur("LEASE", 60*time.Second),
+			PollInterval:         e.dur("POLL_INTERVAL", 100*time.Millisecond),
+			FallbackPollInterval: e.dur("FALLBACK_POLL_INTERVAL", time.Second),
+			DisableListen:        !e.bool("LISTEN_NOTIFY", true),
+			ReapInterval:         e.dur("REAP_INTERVAL", 5*time.Second),
+			MaxAttempts:          e.int("MAX_ATTEMPTS", 12),
 			Backoff: worker.Backoff{
 				Base: e.dur("BACKOFF_BASE", time.Second),
 				Max:  e.dur("BACKOFF_MAX", time.Hour),
@@ -64,6 +66,9 @@ func loadConfig() (envConfig, error) {
 	}
 	if cfg.Worker.Lease <= cfg.Worker.AttemptTimeout {
 		e.errs = append(e.errs, errors.New("LEASE must be longer than ATTEMPT_TIMEOUT"))
+	}
+	if cfg.Worker.PollInterval <= 0 || cfg.Worker.FallbackPollInterval <= 0 || cfg.Worker.ReapInterval <= 0 {
+		e.errs = append(e.errs, errors.New("POLL_INTERVAL, FALLBACK_POLL_INTERVAL and REAP_INTERVAL must be positive"))
 	}
 	if cfg.Worker.Concurrency < 0 || cfg.Worker.MaxAttempts < 1 {
 		e.errs = append(e.errs, errors.New("WORKERS must be >= 0 and MAX_ATTEMPTS >= 1"))
@@ -124,6 +129,7 @@ func run() error {
 			serveErr <- err
 		}
 	})
+	wg.Go(func() { st.RunNotifier(ctx) })
 	wg.Go(func() { pool.Run(ctx) })
 	wg.Go(func() { reportQueueDepth(ctx, st, m, log) })
 	log.Info("hookshot started", "workers", cfg.Worker.Concurrency)
@@ -200,6 +206,18 @@ func (e *envReader) int(key string, def int) int {
 		e.errs = append(e.errs, fmt.Errorf("%s: %w", key, err))
 	}
 	return n
+}
+
+func (e *envReader) bool(key string, def bool) bool {
+	v, ok := os.LookupEnv(key)
+	if !ok {
+		return def
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		e.errs = append(e.errs, fmt.Errorf("%s: %w", key, err))
+	}
+	return b
 }
 
 func (e *envReader) dur(key string, def time.Duration) time.Duration {

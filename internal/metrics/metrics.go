@@ -17,6 +17,9 @@ type Metrics struct {
 	LeasesReclaimed prometheus.Counter
 	CircuitOpened   prometheus.Counter
 	LeasesLost      prometheus.Counter
+	// LISTEN/NOTIFY wakeups: 1 while the listener connection is up.
+	ListenerConnected  prometheus.Gauge
+	ListenerReconnects prometheus.Counter
 }
 
 // New creates the metrics and registers them, plus the standard Go runtime and
@@ -65,10 +68,19 @@ func New(reg prometheus.Registerer) *Metrics {
 			Name: "hookshot_leases_lost_total",
 			Help: "Attempts whose result was discarded because the lease had expired.",
 		}),
+		ListenerConnected: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "hookshot_listener_connected",
+			Help: "1 while the LISTEN connection for worker wakeups is up; 0 means workers are polling.",
+		}),
+		ListenerReconnects: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "hookshot_listener_reconnects_total",
+			Help: "Times the LISTEN connection was lost after being established.",
+		}),
 	}
 	reg.MustRegister(
 		m.EventsEnqueued, m.Attempts, m.AttemptDuration, m.Deliveries, m.Retries,
 		m.DeliveryLatency, m.QueueDepth, m.LeasesReclaimed, m.CircuitOpened, m.LeasesLost,
+		m.ListenerConnected, m.ListenerReconnects,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)

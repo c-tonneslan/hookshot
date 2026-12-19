@@ -7,10 +7,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/c-tonneslan/hookshot/internal/metrics"
@@ -35,18 +37,26 @@ func testConfig() worker.Config {
 
 func newPool(t *testing.T, cfg worker.Config) (*worker.Pool, *store.Store) {
 	t.Helper()
+	p, s, _ := newPoolDB(t, cfg)
+	return p, s
+}
+
+func newPoolDB(t *testing.T, cfg worker.Config) (*worker.Pool, *store.Store, *pgxpool.Pool) {
+	t.Helper()
 	db, _ := testdb.New(t)
 	s := store.New(db)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return worker.NewPool(s, cfg, metrics.New(prometheus.NewRegistry()), log), s
+	return worker.NewPool(s, cfg, metrics.New(prometheus.NewRegistry()), log), s, db
 }
 
-// runPool starts the pool and returns a function that stops it and waits.
-func runPool(p *worker.Pool) (stop func()) {
+// runPool starts the pool and the store's wakeup notifier, as main does, and
+// returns a function that stops both and waits.
+func runPool(p *worker.Pool, s *store.Store) (stop func()) {
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { p.Run(ctx); close(done) }()
-	return func() { cancel(); <-done }
+	var wg sync.WaitGroup
+	wg.Go(func() { p.Run(ctx) })
+	wg.Go(func() { s.RunNotifier(ctx) })
+	return func() { cancel(); wg.Wait() }
 }
 
 func waitForStatus(t *testing.T, s *store.Store, id int64, want string) store.Delivery {
@@ -87,7 +97,7 @@ func TestDeliversSignedRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stop := runPool(p)
+	stop := runPool(p, s)
 	defer stop()
 	waitForStatus(t, s, ev.DeliveryIDs[0], store.StatusSucceeded)
 
@@ -114,7 +124,7 @@ func TestRetriesUntilSuccess(t *testing.T) {
 	_, _ = s.CreateEndpoint(ctx, store.Endpoint{URL: srv.URL, Secret: "k", MaxConcurrency: 1})
 	ev, _, _ := s.EnqueueEvent(ctx, "k1", "t", []byte(`{}`))
 
-	stop := runPool(p)
+	stop := runPool(p, s)
 	defer stop()
 	d := waitForStatus(t, s, ev.DeliveryIDs[0], store.StatusSucceeded)
 	if d.Attempts != 3 || len(d.AttemptLog) != 3 {
@@ -136,7 +146,7 @@ func TestDeadLettersAfterMaxAttempts(t *testing.T) {
 	_, _ = s.CreateEndpoint(ctx, store.Endpoint{URL: srv.URL, Secret: "k", MaxConcurrency: 1})
 	ev, _, _ := s.EnqueueEvent(ctx, "k1", "t", []byte(`{}`))
 
-	stop := runPool(p)
+	stop := runPool(p, s)
 	defer stop()
 	d := waitForStatus(t, s, ev.DeliveryIDs[0], store.StatusDead)
 	if d.Attempts != 5 {
@@ -161,7 +171,7 @@ func TestTimeoutIsAFailure(t *testing.T) {
 	_, _ = s.CreateEndpoint(ctx, store.Endpoint{URL: srv.URL, Secret: "k", MaxConcurrency: 1})
 	ev, _, _ := s.EnqueueEvent(ctx, "k1", "t", []byte(`{}`))
 
-	stop := runPool(p)
+	stop := runPool(p, s)
 	defer stop()
 	d := waitForStatus(t, s, ev.DeliveryIDs[0], store.StatusDead)
 	if d.LastError == nil || d.AttemptLog[0].StatusCode != nil {
@@ -185,7 +195,7 @@ func TestRedirectIsNotFollowed(t *testing.T) {
 	_, _ = s.CreateEndpoint(ctx, store.Endpoint{URL: srv.URL, Secret: "k", MaxConcurrency: 1})
 	ev, _, _ := s.EnqueueEvent(ctx, "k1", "t", []byte(`{}`))
 
-	stop := runPool(p)
+	stop := runPool(p, s)
 	defer stop()
 	waitForStatus(t, s, ev.DeliveryIDs[0], store.StatusDead)
 	if followed.Load() {
@@ -210,7 +220,7 @@ func TestGracefulShutdownDrainsInFlight(t *testing.T) {
 		ids = append(ids, ev.DeliveryIDs...)
 	}
 
-	stop := runPool(p)
+	stop := runPool(p, s)
 	for range 3 {
 		<-started
 	}

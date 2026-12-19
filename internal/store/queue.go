@@ -148,6 +148,7 @@ func (s *Store) Complete(ctx context.Context, job *Job, r Result, bp BreakerPoli
 
 	var matched bool
 	var c Completion
+	var openUntil *time.Time
 	err := s.pool.QueryRow(ctx, `
 		WITH done AS (
 		    UPDATE deliveries
@@ -173,18 +174,27 @@ func (s *Store) Complete(ctx context.Context, job *Job, r Result, bp BreakerPoli
 		            ELSE s.circuit_open_until END
 		    FROM done
 		    WHERE s.endpoint_id = done.endpoint_id
-		    RETURNING NOT $10 AND s.consecutive_failures >= $11 AS opened
+		    RETURNING NOT $10 AND s.consecutive_failures >= $11 AS opened, s.circuit_open_until
 		)
-		SELECT EXISTS (SELECT 1 FROM done), coalesce((SELECT opened FROM breaker), false)`,
+		SELECT EXISTS (SELECT 1 FROM done), coalesce((SELECT opened FROM breaker), false),
+		       (SELECT circuit_open_until FROM breaker)`,
 		job.DeliveryID, job.LeaseToken, status, nextAttempt, lastErr,
 		job.Attempt, statusCode, r.Duration.Milliseconds(), r.StartedAt,
 		r.Success, bp.Threshold, bp.Cooldown.Milliseconds(),
-	).Scan(&matched, &c.CircuitOpened)
+	).Scan(&matched, &c.CircuitOpened, &openUntil)
 	if err != nil {
 		return Completion{}, err
 	}
 	if !matched {
 		return Completion{}, ErrLeaseLost
+	}
+	if status == StatusPending {
+		s.Wake(r.RetryAt) // the retry becomes claimable then
+	}
+	if c.CircuitOpened && openUntil != nil {
+		// The endpoint's pending deliveries become claimable when the circuit
+		// closes.
+		s.Wake(*openUntil)
 	}
 	return c, nil
 }
@@ -215,5 +225,8 @@ func (s *Store) ReapExpired(ctx context.Context, maxAttempts int) (int64, error)
 		)
 		SELECT count(*) FROM expired`, maxAttempts,
 	).Scan(&n)
+	if err == nil && n > 0 {
+		s.Wake(time.Time{})
+	}
 	return n, err
 }

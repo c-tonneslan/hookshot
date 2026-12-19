@@ -13,11 +13,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/c-tonneslan/hookshot/internal/metrics"
@@ -31,12 +31,19 @@ type Config struct {
 	// Lease is how long a claimed job is reserved for its worker. It must be
 	// comfortably longer than AttemptTimeout, or slow-but-alive workers will
 	// have their jobs reclaimed and delivered twice.
-	Lease        time.Duration
-	PollInterval time.Duration // idle sleep when there's nothing to claim
-	ReapInterval time.Duration // how often to look for expired leases
-	MaxAttempts  int           // after this many failed attempts, a delivery is dead
-	Backoff      Backoff
-	Breaker      store.BreakerPolicy
+	Lease time.Duration
+	// Idle workers wait for a Postgres notification (see wake.go) and poll
+	// only as a fallback: once per FallbackPollInterval per process while
+	// notifications are working, to catch any that were lost, and once per
+	// PollInterval while they aren't (DisableListen, or the LISTEN connection
+	// is down and reconnecting).
+	PollInterval         time.Duration
+	FallbackPollInterval time.Duration // default 1s
+	DisableListen        bool
+	ReapInterval         time.Duration // how often to look for expired leases
+	MaxAttempts          int           // after this many failed attempts, a delivery is dead
+	Backoff              Backoff
+	Breaker              store.BreakerPolicy
 }
 
 type Pool struct {
@@ -45,12 +52,24 @@ type Pool struct {
 	client  *http.Client
 	log     *slog.Logger
 	metrics *metrics.Metrics
+
+	wake      chan struct{}  // one token lets one idle worker try a claim
+	notes     chan time.Time // due times from the listener, for dispatch
+	listening atomic.Bool
 }
 
 func NewPool(s *store.Store, cfg Config, m *metrics.Metrics, log *slog.Logger) *Pool {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConnsPerHost = cfg.Concurrency
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = 100 * time.Millisecond
+	}
+	if cfg.FallbackPollInterval <= 0 {
+		cfg.FallbackPollInterval = time.Second
+	}
 	return &Pool{
+		wake:  make(chan struct{}, 1),
+		notes: make(chan time.Time, 1024),
 		store: s,
 		cfg:   cfg,
 		client: &http.Client{
@@ -77,6 +96,12 @@ func (p *Pool) Run(ctx context.Context) {
 		wg.Go(func() { p.workLoop(ctx, i) })
 	}
 	wg.Go(func() { p.reapLoop(ctx) })
+	if p.cfg.Concurrency > 0 {
+		wg.Go(func() { p.dispatch(ctx) })
+		if !p.cfg.DisableListen {
+			wg.Go(func() { p.listenLoop(ctx) })
+		}
+	}
 	wg.Wait()
 }
 
@@ -92,10 +117,16 @@ func (p *Pool) workLoop(ctx context.Context, id int) {
 			continue
 		}
 		if job == nil {
-			// Jitter the idle poll so workers don't hit the database in lockstep.
-			sleep(ctx, p.cfg.PollInterval/2+rand.N(p.cfg.PollInterval/2+1))
+			// Nothing claimable: wait until a notification, a timer, or the
+			// fallback poll says there may be (see wake.go).
+			select {
+			case <-ctx.Done():
+			case <-p.wake:
+			}
 			continue
 		}
+		// There may be more due work: let one idle worker look for it.
+		p.wakeOne()
 		// Detach from ctx so a shutdown signal doesn't abort an attempt that
 		// has already started; see Run.
 		p.process(context.WithoutCancel(ctx), log, job)
